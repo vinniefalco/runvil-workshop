@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use runvil_keys::CustomDialect;
+use runvil_client::Dialect;
 use runvil_types::{InferenceBroker, InferenceRequest};
 use workshop_menu::{CatalogBus, MenuBus};
 
@@ -13,13 +13,8 @@ use super::*;
 fn direct(store: &KeyStore) -> Direct {
     let store = store.clone();
     Direct::with_loader(move || {
-        let mut settings = store.resolve_for_run_with_env(true, |_| None)?;
-        let search = settings
-            .brave_key
-            .take()
-            .map(SecretString::new)
-            .transpose()?
-            .map(WebSearchResource::brave);
+        let settings = store.resolver().with_environment(|_| None).resolve()?;
+        let search = brave(&settings);
         Ok((settings, search))
     })
 }
@@ -63,10 +58,10 @@ async fn boot_and_refresh_use_direct_credentials_roles_and_live_model_facts() {
     store.set_base_url("openai", Some(&root)).unwrap();
     store.set("brave", "mock-search-key").unwrap();
     store
-        .set_role("default", Some("openai/team/default"))
+        .set_role(ModelRole::Default, Some("openai/team/default"))
         .unwrap();
     store
-        .set_role("fast", Some("openai-responses/fast"))
+        .set_role(ModelRole::Fast, Some("openai-responses/fast"))
         .unwrap();
 
     let registry = Registry::new();
@@ -149,7 +144,7 @@ async fn refresh_retires_old_routes_and_redacts_provider_errors() {
             "office",
             "Office",
             &format!("{root}/local"),
-            CustomDialect::OpenAi,
+            Dialect::OpenAi,
             None,
         )
         .unwrap();
@@ -158,7 +153,7 @@ async fn refresh_retires_old_routes_and_redacts_provider_errors() {
             "bad",
             "Bad",
             &format!("{root}/bad"),
-            CustomDialect::OpenAi,
+            Dialect::OpenAi,
             Some("private-key"),
         )
         .unwrap();

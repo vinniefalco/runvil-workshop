@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
 use runvil_client::{Broker, BrokerConfig, BrokerPool, WebSearchResource};
-use runvil_keys::{KeyStore, ResolvedSecrets, find_provider};
-use runvil_types::{Error, ModelDescriptor, ModelId, ModelRole, ModelWorkload, SecretString};
+use runvil_keys::{KeyStore, ModelSourceState, ResolvedSecrets};
+use runvil_types::{Error, ModelDescriptor, ModelId, ModelRole, ModelWorkload};
 use serde_json::{Value, json};
 use workshop_protocol::Activity;
 use workshop_registry::{BackgroundTaskAdapter, Push, Registration, Registry, ShutdownHandle};
@@ -44,8 +44,8 @@ impl Direct {
                 return Ok((ResolvedSecrets::default(), None));
             }
             let store = KeyStore::open_default();
-            let mut settings = store.resolve_for_run(true)?;
-            let search = brave(&store, settings.brave_key.take());
+            let settings = store.resolve()?;
+            let search = brave(&settings);
             Ok((settings, search))
         })
     }
@@ -75,7 +75,7 @@ impl Direct {
                 .map_err(|_| "Invalid fixture key.")?;
         }
         Ok(Self::with_loader(move || {
-            Ok((store.resolve_for_run_with_env(true, |_| None)?, None))
+            Ok((store.resolver().with_environment(|_| None).resolve()?, None))
         }))
     }
 
@@ -178,15 +178,11 @@ impl Direct {
     }
 }
 
-fn brave(store: &KeyStore, saved: Option<String>) -> Option<WebSearchResource> {
-    let entry = find_provider("brave").ok()?;
-    // resolve_for_run supplies the stored fallback only.
-    let key = std::env::var(&entry.key_env)
-        .ok()
-        .filter(|key| !key.is_empty())
-        .or(saved)?;
-    WebSearchResource::brave(SecretString::new(key).ok()?)
-        .with_base_url(&store.effective_base_url(entry).ok()?)
+fn brave(settings: &ResolvedSecrets) -> Option<WebSearchResource> {
+    let search = settings.brave()?;
+    let key = search.key.clone()?;
+    WebSearchResource::brave(key)
+        .with_base_url(search.base_url.url())
         .ok()
 }
 
@@ -206,41 +202,44 @@ pub(crate) fn model_record(info: &ModelDescriptor) -> Value {
 
 async fn discover(
     pool: &BrokerPool,
-    mut settings: ResolvedSecrets,
+    settings: ResolvedSecrets,
     search: Option<WebSearchResource>,
 ) -> Current {
-    // resolve_for_run lists unconfigured providers too. A stock loopback
-    // address alone is not permission to probe the local service.
-    settings.endpoints.retain(|ep| {
-        ep.key().is_some()
-            || (ep.base_url().is_loopback()
-                && (ep.base_url() != &ep.provider().base_url || find_provider(ep.id()).is_err()))
-    });
-    if settings.endpoints.is_empty() {
+    let listing_endpoints: Vec<_> = settings
+        .model_sources()
+        .iter()
+        .filter_map(|source| match &source.state {
+            ModelSourceState::Ready(ep) => Some(ep.clone()),
+            ModelSourceState::Unconfigured | ModelSourceState::Invalid(_) => None,
+        })
+        .collect();
+    if listing_endpoints.is_empty() {
         return Err(LOGIN);
     }
 
-    let mut roles = BrokerConfig::new(settings.endpoints.clone());
-    // One OpenAI listing supplies both the Chat and Responses profiles.
-    let listings = stream::iter(
-        settings
-            .endpoints
-            .into_iter()
-            .filter(|ep| ep.id() != "openai-responses"),
-    )
-    .map(|ep| {
-        let pool = pool.clone();
-        async move {
-            let client = pool.client(ep).ok()?;
-            tokio::time::timeout(Duration::from_secs(10), client.fetch_route_models())
-                .await
-                .ok()?
-                .ok()
+    let mut configured = Vec::with_capacity(listing_endpoints.len());
+    for ep in &listing_endpoints {
+        configured.push(ep.clone());
+        if let Some(sibling) = ep.responses_sibling() {
+            configured.push(sibling);
         }
-    })
-    .buffer_unordered(8)
-    .collect::<Vec<_>>()
-    .await;
+    }
+    let mut roles = BrokerConfig::new(configured);
+    // `model_sources` yields OpenAI once, and `fetch_route_models` returns both routes.
+    let listings = stream::iter(listing_endpoints)
+        .map(|ep| {
+            let pool = pool.clone();
+            async move {
+                let client = pool.client(ep).ok()?;
+                tokio::time::timeout(Duration::from_secs(10), client.fetch_route_models())
+                    .await
+                    .ok()?
+                    .ok()
+            }
+        })
+        .buffer_unordered(8)
+        .collect::<Vec<_>>()
+        .await;
     let models: BTreeMap<_, _> = listings
         .into_iter()
         .flatten()
