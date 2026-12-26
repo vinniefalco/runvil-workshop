@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use futures_util::{StreamExt, stream};
-use runvil_client::{Broker, BrokerConfig, BrokerPool, WebSearchResource};
+use runvil_client::{Broker, BrokerConfig, BrokerPool, Model, WebSearchResource};
 use runvil_keys::{KeyStore, ModelSourceState, ResolvedSecrets};
 use runvil_types::{Error, ModelDescriptor, ModelId, ModelRole, ModelWorkload};
 use serde_json::{Value, json};
@@ -28,11 +28,13 @@ pub(crate) struct Direct {
 }
 
 struct Catalog {
-    models: BTreeMap<String, ModelDescriptor>,
+    models: BTreeMap<String, Model>,
     default: String,
     roles: BrokerConfig,
     active: Option<Arc<Broker>>,
     search: Option<WebSearchResource>,
+    /// Redacted warning when at least one provider failed while others succeeded.
+    warning: Option<String>,
 }
 
 impl Direct {
@@ -118,16 +120,28 @@ impl Direct {
                 models.sort_by_key(|(key, _)| *key != &catalog.default);
                 models
                     .into_iter()
-                    .map(|(_, info)| info.clone())
+                    .map(|(_, model)| model.model_info().clone())
                     .collect::<Vec<_>>()
             })
             .map_err(|e| (*e).to_owned());
+        let warning = next
+            .as_ref()
+            .ok()
+            .and_then(|catalog| catalog.warning.clone());
         *self.current() = Some(next);
         if let Some(push) = &self.push {
             match &result {
                 Ok(models) => {
                     push.push_models_catalog(models.iter().map(model_record).collect());
-                    push.push_idle();
+                    if let Some(warning) = &warning {
+                        push.push_failure(
+                            "Models partially unavailable",
+                            warning,
+                            Activity::General,
+                        );
+                    } else {
+                        push.push_idle();
+                    }
                 }
                 Err(message) => {
                     push.push_models_catalog(Vec::new());
@@ -139,6 +153,8 @@ impl Direct {
     }
 
     /// The menu pick overrides the saved default for both model and role selection.
+    /// Existing selections that still appear in a refreshed catalog remain active
+    /// in `MenuBus::reconcile_catalog`.
     pub(crate) fn selected(&self, slug: &str) -> Result<(Arc<Broker>, ModelDescriptor), String> {
         let mut current = self.current();
         let catalog = current
@@ -146,30 +162,33 @@ impl Direct {
             .ok_or(LOGIN)?
             .as_mut()
             .map_err(|e| (*e).to_owned())?;
-        let info = catalog.models.get(slug).ok_or(
+        let model = catalog.models.get(slug).ok_or(
             "The selected model is unavailable. Choose Refresh models and select a chat model.",
         )?;
         let config = catalog
             .roles
             .clone()
-            .with_model(slug)
-            .with_role(ModelRole::Default, slug)
-            .with_model_info(info.clone());
+            .with_model(model.clone())
+            .with_role(ModelRole::Default, model.clone());
         let broker = self
             .pool
             .prepare(config, catalog.active.as_ref())
             .map_err(|_| "Check the selected model and role settings in `runvil login`.")?;
         catalog.active = Some(broker.clone());
-        Ok((broker, info.clone()))
+        Ok((broker, model.model_info().clone()))
     }
 
     pub(crate) fn default_slug(&self) -> Option<String> {
         Some(self.current().as_ref()?.as_ref().ok()?.default.clone())
     }
 
-    /// Replayed on reconnect even if another status replaced the startup error.
-    pub(crate) fn failure(&self) -> Option<&'static str> {
-        self.current().as_ref()?.as_ref().err().copied()
+    /// Replayed on reconnect even if another status replaced the startup error
+    /// or partial-discovery warning.
+    pub(crate) fn failure(&self) -> Option<String> {
+        match self.current().as_ref()? {
+            Ok(catalog) => catalog.warning.clone(),
+            Err(message) => Some((*message).to_owned()),
+        }
     }
 
     /// Only for trusted Plugin resources. The serialized value contains the key.
@@ -205,25 +224,29 @@ async fn discover(
     settings: ResolvedSecrets,
     search: Option<WebSearchResource>,
 ) -> Current {
-    let mut any_invalid = false;
+    let mut failed_providers = Vec::new();
     let listing_endpoints: Vec<_> = settings
         .model_sources()
         .iter()
         .filter_map(|source| match &source.state {
-            ModelSourceState::Ready(ep) => Some(ep.clone()),
+            ModelSourceState::Ready(ep) => Some((source.entry.id.clone(), ep.clone())),
             ModelSourceState::Unconfigured => None,
             ModelSourceState::Invalid(_) => {
-                any_invalid = true;
+                failed_providers.push(source.entry.id.clone());
                 None
             }
         })
         .collect();
     if listing_endpoints.is_empty() {
-        return Err(if any_invalid { DISCOVERY } else { LOGIN });
+        return Err(if failed_providers.is_empty() {
+            LOGIN
+        } else {
+            DISCOVERY
+        });
     }
 
     let mut configured = Vec::with_capacity(listing_endpoints.len());
-    for ep in &listing_endpoints {
+    for (_, ep) in &listing_endpoints {
         configured.push(ep.clone());
         if let Some(sibling) = ep.responses_sibling() {
             configured.push(sibling);
@@ -232,32 +255,52 @@ async fn discover(
     let mut roles = BrokerConfig::new(configured);
     // `model_sources` yields OpenAI once, and `fetch_route_models` returns both routes.
     let listings = stream::iter(listing_endpoints)
-        .map(|ep| {
+        .map(|(provider_id, ep)| {
             let pool = pool.clone();
             async move {
-                let client = pool.client(ep).ok()?;
-                tokio::time::timeout(Duration::from_secs(10), client.fetch_route_models())
-                    .await
-                    .ok()?
-                    .ok()
+                let Ok(client) = pool.client(ep) else {
+                    return (provider_id, Vec::new(), true);
+                };
+                let Ok(Ok(infos)) =
+                    tokio::time::timeout(Duration::from_secs(10), client.fetch_route_models())
+                        .await
+                else {
+                    return (provider_id, Vec::new(), true);
+                };
+                let mut skipped = false;
+                let handles = infos
+                    .into_iter()
+                    .filter(|info| info.kind() == Some(ModelWorkload::Chat))
+                    .filter_map(|info| {
+                        if let Ok(model) = client.model_from_info(info) {
+                            Some((slug(model.model_id()), model))
+                        } else {
+                            skipped = true;
+                            None
+                        }
+                    })
+                    .collect();
+                (provider_id, handles, skipped)
             }
         })
         .buffer_unordered(8)
         .collect::<Vec<_>>()
         .await;
-    let models: BTreeMap<_, _> = listings
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|info| info.kind() == Some(ModelWorkload::Chat))
-        .map(|info| (slug(info.id()), info))
-        .collect();
+    let mut models = BTreeMap::new();
+    for (provider_id, handles, had_error) in listings {
+        if had_error {
+            failed_providers.push(provider_id);
+        }
+        for (key, model) in handles {
+            models.insert(key, model);
+        }
+    }
     // Compare endpoint and upstream separately: "openai" should precede
     // "openai-responses" even though '-' sorts before the slug separator.
     let mut default = slug(
         models
             .values()
-            .map(ModelDescriptor::id)
+            .map(Model::model_id)
             .min()
             .ok_or(DISCOVERY)?,
     );
@@ -268,23 +311,32 @@ async fn discover(
         let Ok((_, id)) = roles.resolve_model(selector) else {
             continue;
         };
-        let Some(info) = models.get(&slug(&id)) else {
+        let Some(model) = models.get(&slug(&id)) else {
             continue;
         };
         if role == ModelRole::Default {
             default = slug(&id);
         } else {
-            roles = roles
-                .with_role(role, selector)
-                .with_model_info(info.clone());
+            roles = roles.with_role(role, model.clone());
         }
     }
+    let warning = if failed_providers.is_empty() {
+        None
+    } else {
+        failed_providers.sort();
+        failed_providers.dedup();
+        Some(format!(
+            "Could not refresh {}. Check the connection and `runvil login`, then choose Refresh models.",
+            failed_providers.join(", ")
+        ))
+    };
     Ok(Catalog {
         models,
         default,
         roles,
         active: None,
         search,
+        warning,
     })
 }
 

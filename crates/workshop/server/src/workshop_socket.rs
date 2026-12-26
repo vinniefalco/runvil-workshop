@@ -136,7 +136,7 @@ async fn run_connection(mut socket: WebSocket, state: SocketState) {
         return;
     }
     if let Some(message) = state.registry().state::<Direct>().and_then(|d| d.failure()) {
-        send_error(&mut socket, None, message).await;
+        send_error(&mut socket, None, &message).await;
     }
 
     let mut refresh = FuturesUnordered::<Refresh>::new();
