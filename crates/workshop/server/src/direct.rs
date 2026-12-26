@@ -205,16 +205,21 @@ async fn discover(
     settings: ResolvedSecrets,
     search: Option<WebSearchResource>,
 ) -> Current {
+    let mut any_invalid = false;
     let listing_endpoints: Vec<_> = settings
         .model_sources()
         .iter()
         .filter_map(|source| match &source.state {
             ModelSourceState::Ready(ep) => Some(ep.clone()),
-            ModelSourceState::Unconfigured | ModelSourceState::Invalid(_) => None,
+            ModelSourceState::Unconfigured => None,
+            ModelSourceState::Invalid(_) => {
+                any_invalid = true;
+                None
+            }
         })
         .collect();
     if listing_endpoints.is_empty() {
-        return Err(LOGIN);
+        return Err(if any_invalid { DISCOVERY } else { LOGIN });
     }
 
     let mut configured = Vec::with_capacity(listing_endpoints.len());

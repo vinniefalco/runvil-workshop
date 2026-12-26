@@ -174,3 +174,18 @@ async fn refresh_retires_old_routes_and_redacts_provider_errors() {
     assert!(service.selected("office/model").is_err());
     assert!(issued.models().await.unwrap().get(info.id()).is_some());
 }
+
+#[tokio::test]
+async fn invalid_only_url_reports_discovery_failure_instead_of_login() {
+    let store = KeyStore::in_memory();
+    let service = Direct::with_loader(move || {
+        let settings = store
+            .resolver()
+            .environment_only()
+            .with_environment(|name| (name == "OPENAI_BASE_URL").then(|| "ftp://bad.test".into()))
+            .resolve()?;
+        Ok((settings, None))
+    });
+    let error = service.refresh().await.unwrap_err();
+    assert_eq!(error, DISCOVERY);
+}
